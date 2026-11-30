@@ -5,11 +5,13 @@ import type { ActAgent, ActMessage, Interceptor } from './agent.ts';
 
 import readline from 'node:readline/promises';
 import { stdin as input, stdout as output } from 'node:process';
+import type { SessionStore } from './store.js';
 
 
 export class OrchBuilder {
     public instructions: string | undefined;
     public agentList: ActAgent[];
+    public store?: SessionStore;
 
     constructor() {
         this.agentList = [];
@@ -24,6 +26,11 @@ export class OrchBuilder {
         return this;
     }
 
+    public withStore(store: SessionStore) {
+        this.store = store;
+        return this;
+    }
+
 }
 
 export class Orchestrator {
@@ -31,6 +38,8 @@ export class Orchestrator {
     private messageHistory: ActMessage[];
     private agentMap: Map<string, ActAgent>;
     private openai: OpenAI;
+
+    private store?: SessionStore | undefined;
 
     private MAX_LOOPS = 20;
     private interceptors: Interceptor[];
@@ -57,6 +66,7 @@ export class Orchestrator {
 
         this.messageHistory = [];
         this.interceptors = [];
+        this.store = builder.store;
     }
 
     builder() {
@@ -73,12 +83,18 @@ export class Orchestrator {
         }
     }
 
-    public async run(query: string) {
+    public async run(query: string, sessionId?: string) {
+        // Seed the working history from the DB (user inputs + final outputs)
+        if (sessionId && this.store) {
+            this.messageHistory = await this.store.load(sessionId);
+        }
+
         // append user query to history
-        this.messageHistory.push({
+        const userMsg: ActMessage = {
             role: 'user',
             content: query
-        });
+        };
+        this.messageHistory.push(userMsg);
 
         for (let i = 0; i < this.MAX_LOOPS; i++) {
             const response = await this.openai.responses.create({
@@ -99,6 +115,9 @@ export class Orchestrator {
             const parsedResponse = JSON.parse(response.output_text);
 
             if (parsedResponse.step.toLowerCase() === 'output') {
+                if (sessionId && this.store) {
+                    await this.store.append(sessionId, [userMsg, assistantMsg]);
+                }
                 return assistantMsg;
             }
 

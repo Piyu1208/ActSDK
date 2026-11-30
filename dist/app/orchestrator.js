@@ -6,6 +6,7 @@ import { stdin as input, stdout as output } from 'node:process';
 export class OrchBuilder {
     instructions;
     agentList;
+    store;
     constructor() {
         this.agentList = [];
     }
@@ -16,12 +17,17 @@ export class OrchBuilder {
         this.agentList.push(...agents);
         return this;
     }
+    withStore(store) {
+        this.store = store;
+        return this;
+    }
 }
 export class Orchestrator {
     instructions;
     messageHistory;
     agentMap;
     openai;
+    store;
     MAX_LOOPS = 20;
     interceptors;
     constructor(builder) {
@@ -43,6 +49,7 @@ export class Orchestrator {
         `;
         this.messageHistory = [];
         this.interceptors = [];
+        this.store = builder.store;
     }
     builder() {
         return new OrchBuilder();
@@ -55,12 +62,17 @@ export class Orchestrator {
             interceptor(message);
         }
     }
-    async run(query) {
+    async run(query, sessionId) {
+        // Seed the working history from the DB (user inputs + final outputs)
+        if (sessionId && this.store) {
+            this.messageHistory = await this.store.load(sessionId);
+        }
         // append user query to history
-        this.messageHistory.push({
+        const userMsg = {
             role: 'user',
             content: query
-        });
+        };
+        this.messageHistory.push(userMsg);
         for (let i = 0; i < this.MAX_LOOPS; i++) {
             const response = await this.openai.responses.create({
                 model: 'gpt-4o-mini',
@@ -77,6 +89,9 @@ export class Orchestrator {
             this.notifyInterceptor(assistantMsg);
             const parsedResponse = JSON.parse(response.output_text);
             if (parsedResponse.step.toLowerCase() === 'output') {
+                if (sessionId && this.store) {
+                    await this.store.append(sessionId, [userMsg, assistantMsg]);
+                }
                 return assistantMsg;
             }
             if (parsedResponse.step.toLowerCase() === 'handoff') {
