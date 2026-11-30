@@ -12,4 +12,14 @@ export declare class MongoStore implements SessionStore {
     load(id: string): Promise<ActMessage[]>;
     append(id: string, msgs: ActMessage[]): Promise<void>;
 }
+export declare class PostgresStore implements SessionStore {
+    private pool;
+    private ready;
+    private table;
+    constructor(connectionString: string, tableName?: string);
+    private ensureReady;
+    load(id: string): Promise<ActMessage[]>;
+    append(id: string, msgs: ActMessage[]): Promise<void>;
+    close(): Promise<void>;
+}
 //# sourceMappingURL=store.d.ts.map

@@ -3,10 +3,8 @@ import { ActBuilder } from './app/agent.js';
 import { OrchBuilder } from './app/orchestrator.js';
 import { weatherTool, cliAccessTool, webSearchTool } from './tools.js';
 import { fileTools } from './fileTools.js';
-import { MongoClient } from 'mongodb';
-import { MongoStore } from './app/store.js';
-const client = new MongoClient('mongodb+srv://piyu22551_db_user:6wwlVP9RC54OgNEZ@cluster0.torsvy3.mongodb.net/');
-await client.connect();
+import { PostgresStore } from './app/store.js';
+const store = new PostgresStore(process.env.NEON_URL);
 async function init() {
     const codingAgent = new ActBuilder()
         .setInstructions('You are a coding agent.')
@@ -25,7 +23,7 @@ async function init() {
     researchAgent.attachInterceptor((msg) => console.log(msg));
     const orchestrator = new OrchBuilder()
         .handoff([codingAgent, weatherAgent, researchAgent])
-        .withStore(new MongoStore(client.db('myapp')))
+        .withStore(store)
         .build();
     orchestrator.attachInterceptor((msg) => console.log(msg));
     try {
@@ -33,7 +31,7 @@ async function init() {
         console.log(res);
     }
     finally {
-        await client.close();
+        await store.close();
     }
 }
 init().catch(err => {

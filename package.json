@@ -13,6 +13,7 @@
   "license": "ISC",
   "devDependencies": {
     "@types/node": "^26.6.6",
+    "@types/pg": "^8.23.1",
     "tsx": "^4.23.15",
     "typescript": "^7.0.2"
   },
@@ -21,6 +22,7 @@
     "axios": "^1.21.1",
     "dotenv": "^18.0.10",
     "mongodb": "^7.9.1",
-    "openai": "^7.57.0"
+    "openai": "^7.57.0",
+    "pg": "^8.23.1"
   }
 }
