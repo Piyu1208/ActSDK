@@ -5,11 +5,13 @@ import type { ActAgent, ActMessage, Interceptor } from './agent.ts';
 
 import readline from 'node:readline/promises';
 import { stdin as input, stdout as output } from 'node:process';
+import type { SessionStore } from './store.js';
 
 
 export class OrchBuilder {
     public instructions: string | undefined;
     public agentList: ActAgent[];
+    public store?: SessionStore;
 
     constructor() {
         this.agentList = [];
@@ -24,6 +26,11 @@ export class OrchBuilder {
         return this;
     }
 
+    public withStore(store: SessionStore) {
+        this.store = store;
+        return this;
+    }
+
 }
 
 export class Orchestrator {
@@ -31,6 +38,8 @@ export class Orchestrator {
     private messageHistory: ActMessage[];
     private agentMap: Map<string, ActAgent>;
     private openai: OpenAI;
+
+    private store?: SessionStore | undefined;
 
     private MAX_LOOPS = 20;
     private interceptors: Interceptor[];
@@ -57,6 +66,7 @@ export class Orchestrator {
 
         this.messageHistory = [];
         this.interceptors = [];
+        this.store = builder.store;
     }
 
     builder() {
@@ -73,7 +83,85 @@ export class Orchestrator {
         }
     }
 
-    public async run(query: string, chatHistory: ActMessage[] = []) {
+    public async run(query: string, sessionId?: string) {
+        // Seed the working history from the DB (user inputs + final outputs)
+        if (sessionId && this.store) {
+            this.messageHistory = await this.store.load(sessionId);
+        }
+
+        // append user query to history
+        const userMsg: ActMessage = {
+            role: 'user',
+            content: query
+        };
+        this.messageHistory.push(userMsg);
+
+        for (let i = 0; i < this.MAX_LOOPS; i++) {
+            const response = await this.openai.responses.create({
+                model: 'gpt-4o-mini',
+                input: [
+                    { role: 'system', content: this.instructions },
+                    ...this.messageHistory.map(e => ({ role: e.role, content: e.content }))
+                ]
+            });
+
+            const assistantMsg: ActMessage = {
+                role: 'assistant',
+                content: response.output_text
+            };
+            this.messageHistory.push(assistantMsg);
+            this.notifyInterceptor(assistantMsg);
+
+            const parsedResponse = JSON.parse(response.output_text);
+
+            if (parsedResponse.step.toLowerCase() === 'output') {
+                if (sessionId && this.store) {
+                    await this.store.append(sessionId, [userMsg, assistantMsg]);
+                }
+                return assistantMsg;
+            }
+
+            if (parsedResponse.step.toLowerCase() === 'handoff') {
+                const { agentName, input } = parsedResponse;
+                const agent = this.agentMap.get(agentName) as ActAgent;
+
+                if (!agent) {
+                    this.messageHistory.push({
+                        role: 'developer',
+                        content: `Error: agent with name ${agentName} does not exist.`
+                    });
+
+                    this.notifyInterceptor({
+                        role: 'developer',
+                        content: `Error: agent with agent name ${agentName} does not exist.`
+                    });
+
+                    continue;
+                }
+
+                const agentRes = await agent.run(input) as ActMessage;
+                this.messageHistory.push({
+                    role: 'developer',
+                    content: JSON.stringify({
+                        agentName,
+                        input,
+                        agentRes: agentRes.content
+                    })
+                });
+
+                this.notifyInterceptor({
+                    role: 'developer',
+                    content: JSON.stringify({
+                        agentName,
+                        input,
+                        agentRes: JSON.parse(agentRes.content).text
+                    })
+                });
+            }
+        }
+    }
+
+    public async consoleRun(query: string, chatHistory: ActMessage[] = []) {
         // Working history for this run only. Handoffs and intermediate steps stay here.
         const messages: ActMessage[] = [
             ...chatHistory,
@@ -160,7 +248,7 @@ export class Orchestrator {
 
                 try {
                     // run() adds the user query itself, so don't push it beforehand
-                    const result = await this.run(query, chatHistory);
+                    const result = await this.consoleRun(query, chatHistory);
 
                     if (!result) {
                         console.log('Agent: (no final output; max loops reached)\n');
