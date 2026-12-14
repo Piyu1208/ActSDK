@@ -27,7 +27,7 @@ async function init() {
         .build();
     orchestrator.attachInterceptor((msg) => console.log(msg));
     try {
-        const res = await orchestrator.run('What is my name?', 'chat-1');
+        const res = await orchestrator.run('Can you name some famous characters or people who have the same name as me?', 'user-1', 'chat-1');
         console.log(res);
     }
     finally {

@@ -83,10 +83,14 @@ export class Orchestrator {
         }
     }
 
-    public async run(query: string, sessionId?: string) {
+    public async run(query: string, userId?: string, sessionId?: string) {
+        if (sessionId && this.store && !userId) {
+            throw new Error('userId is required when using a session store');
+        }
+
         // Seed the working history from the DB (user inputs + final outputs)
-        if (sessionId && this.store) {
-            this.messageHistory = await this.store.load(sessionId);
+        if (sessionId && userId && this.store) {
+            this.messageHistory = await this.store.load(userId, sessionId);
         }
 
         // append user query to history
@@ -115,8 +119,8 @@ export class Orchestrator {
             const parsedResponse = JSON.parse(response.output_text);
 
             if (parsedResponse.step.toLowerCase() === 'output') {
-                if (sessionId && this.store) {
-                    await this.store.append(sessionId, [userMsg, assistantMsg]);
+                if (sessionId && userId && this.store) {
+                    await this.store.append(userId, sessionId, [userMsg, assistantMsg]);
                 }
                 return assistantMsg;
             }
