@@ -34,6 +34,13 @@ export declare class ActAgent {
     showInstructions(): void;
     attachInterceptor(interceptor: Interceptor): void;
     notifyInterceptor(message: ActMessage): void;
+    /** Strips ```json ... ``` fences the model sometimes wraps around its JSON. */
+    private stripFences;
+    /**
+     * Parses and validates one agent response.
+     * Throws an Error with a model-friendly message if it is invalid.
+     */
+    private parseStep;
     run(query: string): Promise<ActMessage | undefined>;
 }
 //# sourceMappingURL=agent.d.ts.map

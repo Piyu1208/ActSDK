@@ -16,6 +16,19 @@ export interface ActMessage {
 
 export type Interceptor = (message: ActMessage) => void
 
+const INTERMEDIATE_STEPS = ['initial', 'think', 'analyse'] as const;
+type IntermediateStep = typeof INTERMEDIATE_STEPS[number];
+
+type AgentStep =
+    | { step: IntermediateStep; text: string }
+    | { step: 'output'; text: string }
+    | { step: 'tool_request'; functionName: string; input: string }
+    | { step: 'handoff'; agentName: string; input: string };
+
+function isIntermediateStep(step: string): step is IntermediateStep {
+    return (INTERMEDIATE_STEPS as readonly string[]).includes(step);
+}
+
 export class ActBuilder {
     public instructions: string | undefined;
     public toolList: ActTool[];
@@ -48,7 +61,7 @@ export class ActBuilder {
 
 
 export class ActAgent {
-    public name;
+    public name: string;
     private instructions: string;
     private messageHistory: ActMessage[];
     private toolMap: Map<string, ActTool>;
@@ -77,10 +90,10 @@ export class ActAgent {
 
 
         this.instructions = `
-        ${HARNESS_PROMPT}/n/n
+        ${HARNESS_PROMPT}\n\n
 
         System Prompt:
-        ${builder.instructions}/n/n
+        ${builder.instructions}\n\n
 
         Available Tools:
         ${builder.toolList.map(t => JSON.stringify({
@@ -117,7 +130,88 @@ export class ActAgent {
         }
     }
 
-    public async run(query: string) {
+    /** Strips ```json ... ``` fences the model sometimes wraps around its JSON. */
+    private stripFences(raw: string): string {
+        return raw.trim().replace(/^```(?:json)?\s*|\s*```$/g, '').trim();
+    }
+
+    /**
+     * Parses and validates one agent response.
+     * Throws an Error with a model-friendly message if it is invalid.
+     */
+    private parseStep(text: string): AgentStep {
+        let parsed: unknown;
+        try {
+            parsed = JSON.parse(text);
+        } catch {
+            throw new Error('Response was not valid JSON.');
+        }
+
+        if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+            throw new Error('Response must be a JSON object with a string "step" field.');
+        }
+
+        const { step: rawStep, text: body, functionName, agentName, input: rawInput } =
+            parsed as Record<string, unknown>;
+
+        if (typeof rawStep !== 'string') {
+            throw new Error('Response must be a JSON object with a string "step" field.');
+        }
+
+        // Normalise case and accept common spelling variants (INITAL / INITIAL, ANALYZE / ANALYSE)
+        let step = rawStep.toLowerCase();
+        if (step === 'inital') step = 'initial';
+        if (step === 'analyze') step = 'analyse';
+
+        if (isIntermediateStep(step)) {
+            if (typeof body !== 'string') {
+                throw new Error(`A ${rawStep} step requires a string "text" field.`);
+            }
+            return { step, text: body };
+        }
+
+        if (step === 'output') {
+            if (typeof body !== 'string' || !body.trim()) {
+                throw new Error('An OUTPUT step requires a non-empty string "text" field.');
+            }
+            return { step: 'output', text: body };
+        }
+
+        if (step === 'tool_request') {
+            if (typeof functionName !== 'string' || !functionName) {
+                throw new Error('A TOOL_REQUEST requires a string "functionName" field.');
+            }
+            if (rawInput === undefined || rawInput === null) {
+                throw new Error('A TOOL_REQUEST requires an "input" field.');
+            }
+            return {
+                step: 'tool_request',
+                functionName,
+                // tool executors take a string, so serialise object inputs
+                input: typeof rawInput === 'string' ? rawInput : JSON.stringify(rawInput)
+            };
+        }
+
+        if (step === 'handoff') {
+            if (typeof agentName !== 'string' || !agentName) {
+                throw new Error('A HANDOFF requires a string "agentName" field.');
+            }
+            if (rawInput === undefined || rawInput === null) {
+                throw new Error('A HANDOFF requires an "input" field.');
+            }
+            return {
+                step: 'handoff',
+                agentName,
+                input: typeof rawInput === 'string' ? rawInput : JSON.stringify(rawInput)
+            };
+        }
+
+        throw new Error(`Unknown step "${rawStep}". Use INITIAL, THINK, ANALYSE, TOOL_REQUEST or OUTPUT.`);
+    }
+
+    // The explicit return type is required: run() calls itself indirectly through agent.run()
+    // (handoffs), so without it TypeScript infers `any` (error TS7023).
+    public async run(query: string): Promise<ActMessage | undefined> {
 
         // append user query to history
         this.messageHistory.push({
@@ -142,102 +236,94 @@ export class ActAgent {
                 ]
             });
 
+            const assistantMsg: ActMessage = {
+                role: 'assistant',
+                content: this.stripFences(response.output_text)
+            };
+
             // append LLM Response to history
-            this.messageHistory.push({
-                role: 'assistant',
-                content: response.output_text
-            });
+            this.messageHistory.push(assistantMsg);
+            this.notifyInterceptor(assistantMsg);
 
-            this.notifyInterceptor({
-                role: 'assistant',
-                content: response.output_text                
-            })
-
-            // parse LLM Response
-            const parsedResponse = JSON.parse(response.output_text);
-
-
-            // if (parsedResponse.step === "output") :
-            //       return history;
-
-            if (parsedResponse.step.toLowerCase() === 'output') {
-                return this.messageHistory[this.messageHistory.length - 1];
+            // parse + validate LLM Response
+            let parsedResponse: AgentStep;
+            try {
+                parsedResponse = this.parseStep(assistantMsg.content);
+            } catch (err) {
+                // Feed the error back so the model can correct itself on the next loop
+                const errorMsg: ActMessage = {
+                    role: 'developer',
+                    content: `Invalid response: ${err instanceof Error ? err.message : err} Reply with valid JSON only.`
+                };
+                this.messageHistory.push(errorMsg);
+                this.notifyInterceptor(errorMsg);
+                continue;
             }
 
-            // if (parsedResponse.step === "tool_request") :
-            //    {toolName, input} = parsedResponse;
+            if (parsedResponse.step === 'output') {
+                return assistantMsg;
+            }
 
-            //    if (!tool) :
-            //       history.push(errmsg)
-            //       continue
-
-            //    toolResult = toolName(input);
-            //    history.push(toolResult)
-
-
-            if (parsedResponse.step.toLowerCase() === 'handoff') {
+            if (parsedResponse.step === 'handoff') {
                 const { agentName, input } = parsedResponse;
-                const agent = this.agentMap.get(agentName) as ActAgent;
+                const agent = this.agentMap.get(agentName);
 
                 if (!agent) {
-                    this.messageHistory.push({
+                    const errorMsg: ActMessage = {
                         role: 'developer',
                         content: `Error: agent with agent name ${agentName} does not exist.`
-                    });
-
-                    this.notifyInterceptor({
-                        role: 'developer',
-                        content: `Error: agent with agent name ${agentName} does not exist.`                        
-                    });
-
+                    };
+                    this.messageHistory.push(errorMsg);
+                    this.notifyInterceptor(errorMsg);
                     continue;
                 }
 
                 const res = await agent.run(input);
                 console.log(res);
-                return;
+
+                // Return the sub-agent's final message so the caller (e.g. the orchestrator) can use it
+                return res;
             }
 
-            if (parsedResponse.step.toLowerCase() === 'tool_request') {
-                const { functionName, input } = parsedResponse;
-                const tool = this.toolMap.get(functionName);
-
-                if (!tool) {
-                    this.messageHistory.push({
-                        role: 'developer',
-                        content: `Error: tool with tool name ${functionName} does not exist.`
-                    });
-
-                    this.notifyInterceptor({
-                        role: 'developer',
-                        content: `Error: tool with tool name ${functionName} does not exist.`                        
-                    })
-
-                    continue;
-                }
-
-                const toolResult = await tool.executor(input);
-                this.messageHistory.push({
-                    role: 'developer',
-                    content: JSON.stringify({
-                        functionName,
-                        input,
-                        toolResult
-                    })
-                });
-
-                this.notifyInterceptor({
-                    role: 'developer',
-                    content: JSON.stringify({
-                        functionName,
-                        input,
-                        toolResult
-                    })                    
-                });
+            // INITIAL / THINK / ANALYSE are intermediate steps: nothing to execute, let the model continue
+            if (parsedResponse.step !== 'tool_request') {
+                continue;
             }
 
+            // step === 'tool_request'
+            const { functionName, input } = parsedResponse;
+            const tool = this.toolMap.get(functionName);
+
+            if (!tool) {
+                const errorMsg: ActMessage = {
+                    role: 'developer',
+                    content: `Error: tool with tool name ${functionName} does not exist.`
+                };
+                this.messageHistory.push(errorMsg);
+                this.notifyInterceptor(errorMsg);
+                continue;
+            }
+
+            // A throwing tool shouldn't kill the run: report the error to the model so it can recover
+            let toolResult: string;
+            try {
+                toolResult = await tool.executor(input);
+            } catch (err) {
+                toolResult = `Error: tool ${functionName} failed: ${err instanceof Error ? err.message : err}`;
+            }
+
+            const resultMsg: ActMessage = {
+                role: 'developer',
+                content: JSON.stringify({
+                    functionName,
+                    input,
+                    toolResult
+                })
+            };
+            this.messageHistory.push(resultMsg);
+            this.notifyInterceptor(resultMsg);
         }
+
+        return undefined;
     }
 }
-
-

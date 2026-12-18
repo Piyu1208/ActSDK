@@ -3,6 +3,7 @@ import OpenAI from 'openai';
 import 'dotenv/config';
 import readline from 'node:readline/promises';
 import { stdin as input, stdout as output } from 'node:process';
+const INTERMEDIATE_STEPS = ['think', 'plan', 'analyse'];
 export class OrchBuilder {
     instructions;
     agentList;
@@ -33,7 +34,7 @@ export class Orchestrator {
     constructor(builder) {
         this.agentMap = new Map();
         this.openai = new OpenAI({
-            baseURL: 'https://aicredits.in/v1',
+            baseURL: process.env.BASE_URL,
             apiKey: process.env.OPENAI_API_KEY
         });
         for (const a of builder.agentList) {
@@ -62,6 +63,64 @@ export class Orchestrator {
             interceptor(message);
         }
     }
+    /** Strips ```json ... ``` fences the model sometimes wraps around its JSON. */
+    stripFences(raw) {
+        return raw.trim().replace(/^```(?:json)?\s*|\s*```$/g, '').trim();
+    }
+    /**
+     * Parses and validates one orchestrator response.
+     * Throws an Error with a model-friendly message if it is invalid.
+     */
+    parseStep(text) {
+        let data;
+        try {
+            data = JSON.parse(text);
+        }
+        catch {
+            throw new Error('Response was not valid JSON.');
+        }
+        if (!data || typeof data !== 'object' || typeof data.step !== 'string') {
+            throw new Error('Response must be a JSON object with a string "step" field.');
+        }
+        // Accept the American spelling too
+        const step = data.step.toLowerCase() === 'analyze' ? 'analyse' : data.step.toLowerCase();
+        if (INTERMEDIATE_STEPS.includes(step)) {
+            if (typeof data.text !== 'string') {
+                throw new Error(`A ${data.step} step requires a string "text" field.`);
+            }
+            return { step: step, text: data.text };
+        }
+        if (step === 'output') {
+            if (typeof data.text !== 'string' || !data.text.trim()) {
+                throw new Error('An OUTPUT step requires a non-empty string "text" field.');
+            }
+            return { step: 'output', text: data.text };
+        }
+        if (step === 'handoff') {
+            if (typeof data.agentName !== 'string' || !data.agentName) {
+                throw new Error('A handoff requires a string "agentName" field.');
+            }
+            if (data.input === undefined || data.input === null) {
+                throw new Error('A handoff requires an "input" field.');
+            }
+            return {
+                step: 'handoff',
+                agentName: data.agentName,
+                input: typeof data.input === 'string' ? data.input : JSON.stringify(data.input)
+            };
+        }
+        throw new Error(`Unknown step "${data.step}". Use THINK, PLAN, ANALYSE, HANDOFF or OUTPUT.`);
+    }
+    /** Safely pulls the `text` field out of a sub-agent response, falling back to the raw content. */
+    extractAgentText(content) {
+        try {
+            const parsed = JSON.parse(content);
+            return typeof parsed?.text === 'string' ? parsed.text : content;
+        }
+        catch {
+            return content;
+        }
+    }
     async run(query, userId, sessionId) {
         if (sessionId && this.store && !userId) {
             throw new Error('userId is required when using a session store');
@@ -86,49 +145,63 @@ export class Orchestrator {
             });
             const assistantMsg = {
                 role: 'assistant',
-                content: response.output_text
+                content: this.stripFences(response.output_text)
             };
             this.messageHistory.push(assistantMsg);
             this.notifyInterceptor(assistantMsg);
-            const parsedResponse = JSON.parse(response.output_text);
-            if (parsedResponse.step.toLowerCase() === 'output') {
+            let parsedResponse;
+            try {
+                parsedResponse = this.parseStep(assistantMsg.content);
+            }
+            catch (err) {
+                // Feed the error back so the model can correct itself on the next loop
+                const errorMsg = {
+                    role: 'developer',
+                    content: `Invalid response: ${err instanceof Error ? err.message : err} Reply with valid JSON only.`
+                };
+                this.messageHistory.push(errorMsg);
+                this.notifyInterceptor(errorMsg);
+                continue;
+            }
+            if (parsedResponse.step === 'output') {
                 if (sessionId && userId && this.store) {
                     await this.store.append(userId, sessionId, [userMsg, assistantMsg]);
                 }
                 return assistantMsg;
             }
-            if (parsedResponse.step.toLowerCase() === 'handoff') {
-                const { agentName, input } = parsedResponse;
-                const agent = this.agentMap.get(agentName);
-                if (!agent) {
-                    this.messageHistory.push({
-                        role: 'developer',
-                        content: `Error: agent with name ${agentName} does not exist.`
-                    });
-                    this.notifyInterceptor({
-                        role: 'developer',
-                        content: `Error: agent with agent name ${agentName} does not exist.`
-                    });
-                    continue;
-                }
-                const agentRes = await agent.run(input);
-                this.messageHistory.push({
-                    role: 'developer',
-                    content: JSON.stringify({
-                        agentName,
-                        input,
-                        agentRes: agentRes.content
-                    })
-                });
-                this.notifyInterceptor({
-                    role: 'developer',
-                    content: JSON.stringify({
-                        agentName,
-                        input,
-                        agentRes: JSON.parse(agentRes.content).text
-                    })
-                });
+            // THINK / PLAN / ANALYSE are intermediate steps: nothing to execute, let the model continue
+            if (parsedResponse.step !== 'handoff') {
+                continue;
             }
+            // step === 'handoff'
+            const { agentName, input: agentInput } = parsedResponse;
+            const agent = this.agentMap.get(agentName);
+            if (!agent) {
+                const errorMsg = {
+                    role: 'developer',
+                    content: `Error: agent with name ${agentName} does not exist.`
+                };
+                this.messageHistory.push(errorMsg);
+                this.notifyInterceptor(errorMsg);
+                continue;
+            }
+            const agentRes = await agent.run(agentInput);
+            this.messageHistory.push({
+                role: 'developer',
+                content: JSON.stringify({
+                    agentName,
+                    input: agentInput,
+                    agentRes: agentRes.content
+                })
+            });
+            this.notifyInterceptor({
+                role: 'developer',
+                content: JSON.stringify({
+                    agentName,
+                    input: agentInput,
+                    agentRes: this.extractAgentText(agentRes.content)
+                })
+            });
         }
     }
     async consoleRun(query, chatHistory = []) {
@@ -147,47 +220,60 @@ export class Orchestrator {
             });
             const assistantMsg = {
                 role: 'assistant',
-                content: response.output_text
+                content: this.stripFences(response.output_text)
             };
             messages.push(assistantMsg);
             this.notifyInterceptor(assistantMsg);
-            const parsedResponse = JSON.parse(response.output_text);
-            if (parsedResponse.step.toLowerCase() === 'output') {
+            let parsedResponse;
+            try {
+                parsedResponse = this.parseStep(assistantMsg.content);
+            }
+            catch (err) {
+                // Feed the error back so the model can correct itself on the next loop
+                const errorMsg = {
+                    role: 'developer',
+                    content: `Invalid response: ${err instanceof Error ? err.message : err} Reply with valid JSON only.`
+                };
+                messages.push(errorMsg);
+                this.notifyInterceptor(errorMsg);
+                continue;
+            }
+            if (parsedResponse.step === 'output') {
                 return assistantMsg;
             }
-            if (parsedResponse.step.toLowerCase() === 'handoff') {
-                // same as before, but push to `messages` instead of this.messageHistory
-                const { agentName, input } = parsedResponse;
-                const agent = this.agentMap.get(agentName);
-                if (!agent) {
-                    messages.push({
-                        role: 'developer',
-                        content: `Error: agent with name ${agentName} does not exist.`
-                    });
-                    this.notifyInterceptor({
-                        role: 'developer',
-                        content: `Error: agent with agent name ${agentName} does not exist.`
-                    });
-                    continue;
-                }
-                const agentRes = await agent.run(input);
-                messages.push({
-                    role: 'developer',
-                    content: JSON.stringify({
-                        agentName,
-                        input,
-                        agentRes: agentRes.content
-                    })
-                });
-                this.notifyInterceptor({
-                    role: 'developer',
-                    content: JSON.stringify({
-                        agentName,
-                        input,
-                        agentRes: JSON.parse(agentRes.content).text
-                    })
-                });
+            // THINK / PLAN / ANALYSE are intermediate steps: nothing to execute, let the model continue
+            if (parsedResponse.step !== 'handoff') {
+                continue;
             }
+            // step === 'handoff'
+            const { agentName, input: agentInput } = parsedResponse;
+            const agent = this.agentMap.get(agentName);
+            if (!agent) {
+                const errorMsg = {
+                    role: 'developer',
+                    content: `Error: agent with name ${agentName} does not exist.`
+                };
+                messages.push(errorMsg);
+                this.notifyInterceptor(errorMsg);
+                continue;
+            }
+            const agentRes = await agent.run(agentInput);
+            messages.push({
+                role: 'developer',
+                content: JSON.stringify({
+                    agentName,
+                    input: agentInput,
+                    agentRes: agentRes.content
+                })
+            });
+            this.notifyInterceptor({
+                role: 'developer',
+                content: JSON.stringify({
+                    agentName,
+                    input: agentInput,
+                    agentRes: this.extractAgentText(agentRes.content)
+                })
+            });
         }
     }
     async chat() {
@@ -203,7 +289,7 @@ export class Orchestrator {
                 if (query.toLowerCase() === 'exit')
                     break;
                 try {
-                    // run() adds the user query itself, so don't push it beforehand
+                    // consoleRun() adds the user query itself, so don't push it beforehand
                     const result = await this.consoleRun(query, chatHistory);
                     if (!result) {
                         console.log('Agent: (no final output; max loops reached)\n');

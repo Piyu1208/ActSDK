@@ -44,7 +44,7 @@ async function init() {
     orchestrator.attachInterceptor((msg) => console.log(msg));
 
     try {
-        const res = await orchestrator.run('Can you name some famous characters or people who have the same name as me?', 'user-1', 'chat-1');
+        const res = await orchestrator.run('Is Dune 3 worth watching?');
         console.log(res);
     } finally {
         await store.close();
