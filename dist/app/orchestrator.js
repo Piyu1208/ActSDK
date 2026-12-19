@@ -1,15 +1,17 @@
 import { ORCHESTRATOR_PROMPT } from './config.js';
 import OpenAI from 'openai';
-import 'dotenv/config';
 import readline from 'node:readline/promises';
 import { stdin as input, stdout as output } from 'node:process';
 const INTERMEDIATE_STEPS = ['think', 'plan', 'analyse'];
+const DEFAULT_MODEL = 'gpt-4o-mini';
+const DEFAULT_MAX_LOOPS = 20;
 export class OrchBuilder {
-    instructions;
     agentList;
     store;
+    options;
     constructor() {
         this.agentList = [];
+        this.options = {};
     }
     build() {
         return new Orchestrator(this);
@@ -22,21 +24,30 @@ export class OrchBuilder {
         this.store = store;
         return this;
     }
+    withOptions(options) {
+        this.options = { ...this.options, ...options };
+        return this;
+    }
 }
 export class Orchestrator {
     instructions;
     messageHistory;
     agentMap;
     openai;
+    model;
+    maxLoops;
     store;
-    MAX_LOOPS = 20;
     interceptors;
     constructor(builder) {
         this.agentMap = new Map();
-        this.openai = new OpenAI({
-            baseURL: process.env.BASE_URL,
-            apiKey: process.env.OPENAI_API_KEY
-        });
+        const apiKey = builder.options.apiKey ?? process.env.OPENAI_API_KEY;
+        if (!apiKey) {
+            throw new Error('actionsdk: no API key found. Pass one with .withOptions({ apiKey }) or set OPENAI_API_KEY.');
+        }
+        const baseURL = builder.options.baseURL ?? process.env.OPENAI_BASE_URL;
+        this.openai = new OpenAI({ apiKey, ...(baseURL ? { baseURL } : {}) });
+        this.model = builder.options.model ?? DEFAULT_MODEL;
+        this.maxLoops = builder.options.maxLoops ?? DEFAULT_MAX_LOOPS;
         for (const a of builder.agentList) {
             this.agentMap.set(a.name, a);
         }
@@ -51,9 +62,6 @@ export class Orchestrator {
         this.messageHistory = [];
         this.interceptors = [];
         this.store = builder.store;
-    }
-    builder() {
-        return new OrchBuilder();
     }
     attachInterceptor(interceptor) {
         this.interceptors.push(interceptor);
@@ -135,9 +143,9 @@ export class Orchestrator {
             content: query
         };
         this.messageHistory.push(userMsg);
-        for (let i = 0; i < this.MAX_LOOPS; i++) {
+        for (let i = 0; i < this.maxLoops; i++) {
             const response = await this.openai.responses.create({
-                model: 'gpt-4o-mini',
+                model: this.model,
                 input: [
                     { role: 'system', content: this.instructions },
                     ...this.messageHistory.map(e => ({ role: e.role, content: e.content }))
@@ -186,6 +194,16 @@ export class Orchestrator {
                 continue;
             }
             const agentRes = await agent.run(agentInput);
+            // agent.run() returns undefined when the sub-agent hits its loop limit
+            if (!agentRes) {
+                const errorMsg = {
+                    role: 'developer',
+                    content: `Error: agent ${agentName} did not produce a final output (loop limit reached).`
+                };
+                this.messageHistory.push(errorMsg);
+                this.notifyInterceptor(errorMsg);
+                continue;
+            }
             this.messageHistory.push({
                 role: 'developer',
                 content: JSON.stringify({
@@ -203,6 +221,7 @@ export class Orchestrator {
                 })
             });
         }
+        return undefined;
     }
     async consoleRun(query, chatHistory = []) {
         // Working history for this run only. Handoffs and intermediate steps stay here.
@@ -210,9 +229,9 @@ export class Orchestrator {
             ...chatHistory,
             { role: 'user', content: query }
         ];
-        for (let i = 0; i < this.MAX_LOOPS; i++) {
+        for (let i = 0; i < this.maxLoops; i++) {
             const response = await this.openai.responses.create({
-                model: 'gpt-4o-mini',
+                model: this.model,
                 input: [
                     { role: 'system', content: this.instructions },
                     ...messages.map(e => ({ role: e.role, content: e.content }))
@@ -258,6 +277,15 @@ export class Orchestrator {
                 continue;
             }
             const agentRes = await agent.run(agentInput);
+            if (!agentRes) {
+                const errorMsg = {
+                    role: 'developer',
+                    content: `Error: agent ${agentName} did not produce a final output (loop limit reached).`
+                };
+                messages.push(errorMsg);
+                this.notifyInterceptor(errorMsg);
+                continue;
+            }
             messages.push({
                 role: 'developer',
                 content: JSON.stringify({
@@ -275,6 +303,7 @@ export class Orchestrator {
                 })
             });
         }
+        return undefined;
     }
     async chat() {
         // Only user queries and final agent output (raw JSON)
@@ -320,4 +349,3 @@ export class Orchestrator {
         return chatHistory;
     }
 }
-//# sourceMappingURL=orchestrator.js.map

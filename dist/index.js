@@ -1,41 +1,6 @@
-import 'dotenv/config';
-import { ActBuilder } from './app/agent.js';
-import { OrchBuilder } from './app/orchestrator.js';
-import { weatherTool, cliAccessTool, webSearchTool } from './tools.js';
-import { fileTools } from './fileTools.js';
-import { PostgresStore } from './app/store.js';
-const store = new PostgresStore(process.env.NEON_URL);
-async function init() {
-    const codingAgent = new ActBuilder()
-        .setInstructions('You are a coding agent.')
-        .tool(fileTools)
-        .build('codingAgent');
-    codingAgent.attachInterceptor((msg) => console.log(`Coding Agent...`));
-    const weatherAgent = new ActBuilder()
-        .setInstructions("You are a realtime weather fetching agent.")
-        .tool([weatherTool])
-        .build('weatherAgent');
-    weatherAgent.attachInterceptor((msg) => console.log(msg));
-    const researchAgent = new ActBuilder()
-        .setInstructions("You are a research agent.")
-        .tool([webSearchTool])
-        .build('researchAgent');
-    researchAgent.attachInterceptor((msg) => console.log(msg));
-    const orchestrator = new OrchBuilder()
-        .handoff([codingAgent, weatherAgent, researchAgent])
-        .withStore(store)
-        .build();
-    orchestrator.attachInterceptor((msg) => console.log(msg));
-    try {
-        const res = await orchestrator.run('Is Dune 3 worth watching?');
-        console.log(res);
-    }
-    finally {
-        await store.close();
-    }
-}
-init().catch(err => {
-    console.error(err);
-    process.exit(1);
-});
-//# sourceMappingURL=index.js.map
+export { ActBuilder, ActAgent } from './app/agent.js';
+export { OrchBuilder, Orchestrator } from './app/orchestrator.js';
+export { PostgresStore } from './app/stores/postgresStore.js';
+export { MongoStore } from './app/stores/mongoStore.js';
+export { weatherTool, webSearchTool } from './tools.js';
+export { fileTools } from './fileTools.js';

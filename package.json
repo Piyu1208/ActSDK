@@ -1,26 +1,49 @@
 {
   "name": "actionsdk",
-  "version": "1.0.0",
-  "description": "",
-  "main": "index.js",
+  "version": "0.1.0",
+  "description": "Lightweight TypeScript SDK for building tool-using agents and orchestrators.",
   "type": "module",
-  "scripts": {
-    "build": "tsc",
-    "start": "node dist/index.js"
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
   },
-  "keywords": [],
-  "author": "",
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "clean": "node -e \"fs.rmSync('dist',{recursive:true,force:true})\"",
+    "build": "npm run clean && tsc",
+    "dev": "tsx examples/demo.ts",
+    "prepublishOnly": "npm run build"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "keywords": [
+    "ai",
+    "agent",
+    "llm",
+    "openai",
+    "orchestrator"
+  ],
+  "author": "Piyush Sharma",
   "license": "ISC",
   "devDependencies": {
     "@types/node": "^26.6.6",
     "@types/pg": "^8.23.1",
     "tsx": "^4.23.15",
-    "typescript": "^7.0.2"
+    "typescript": "^7.0.2",
+    "dotenv": "^18.0.10"
   },
   "dependencies": {
     "@tavily/core": "^1.1.0",
     "axios": "^1.21.1",
-    "dotenv": "^18.0.10",
     "mongodb": "^7.9.1",
     "openai": "^7.57.0",
     "pg": "^8.23.1"

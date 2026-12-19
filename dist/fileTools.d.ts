@@ -7,4 +7,3 @@ export declare const listFilesTool: ActTool;
 export declare const createDirectoryTool: ActTool;
 export declare const searchFilesTool: ActTool;
 export declare const fileTools: ActTool[];
-//# sourceMappingURL=fileTools.d.ts.map
