@@ -90,6 +90,7 @@ The SDK never loads `.env` files itself. Load them in your app, for example with
 | ---------------- | --------------------------------------------------------- |
 | `weatherTool`    | Current weather for a city (Open-Meteo, no key needed)    |
 | `webSearchTool`  | Web search via Tavily (needs `TAVILY_API_KEY`)            |
+| `fileTools`      | Create, read, edit, delete, list and search files in a folder |
 
 To pass a Tavily key directly instead of using the environment:
 
@@ -98,6 +99,78 @@ import { createWebSearchTool } from 'actionsdk';
 
 const search = createWebSearchTool({ apiKey: 'tvly-...' });
 ```
+
+## File tools
+
+`fileTools` lets an agent work with files in a project folder. It is a set of seven tools:
+
+| Tool              | What it does                                                           |
+| ----------------- | ---------------------------------------------------------------------- |
+| `createFile`      | Creates a new file (fails if it already exists)                        |
+| `readFile`        | Reads a text file, optionally only a range of lines                    |
+| `editFile`        | Replaces one exact piece of text in an existing file                   |
+| `deleteFile`      | Deletes a single file (asks for approval by default)                   |
+| `listFiles`       | Lists a folder, optionally recursively                                 |
+| `createDirectory` | Creates a folder, including missing parents                            |
+| `searchFiles`     | Searches file contents or file names                                   |
+
+```ts
+import { ActBuilder, fileTools } from 'actionsdk';
+
+const codingAgent = new ActBuilder()
+    .setInstructions('You are a coding agent.')
+    .tool(fileTools)
+    .build('codingAgent');
+```
+
+> **Warning:** these tools change files on disk with your process's permissions. Only give them to agents you trust, and point them at a folder you are comfortable with them modifying. Creating and editing files does not ask for approval.
+
+### Choosing the folder
+
+By default the tools work in `process.cwd()`, the folder your program was started from. In real applications, set the folder explicitly with `createFileTools`:
+
+```ts
+import { ActBuilder, createFileTools } from 'actionsdk';
+
+const tools = createFileTools({
+    rootDir: '/path/to/project',
+    requireDeleteApproval: true,
+});
+
+const agent = new ActBuilder().tool(tools).build('fileAgent');
+```
+
+| Option                  | Default         | Description                                                                 |
+| ----------------------- | --------------- | --------------------------------------------------------------------------- |
+| `rootDir`               | `process.cwd()` | The folder the tools operate in                                             |
+| `restrictToRoot`        | `true`          | Block any path that resolves outside `rootDir`, including through symlinks  |
+| `requireDeleteApproval` | `true`          | Ask before deleting a file                                                  |
+| `approve`               | terminal prompt | Your own approval function, for example a UI dialog                         |
+| `allowSensitiveFiles`   | `false`         | Allow access to `.env*` files and `.git`                                    |
+
+### Built-in safety rules
+
+- **Folder restriction.** Paths like `../../secret.txt` are rejected, and so are symlinks that point outside `rootDir`. Only turn `restrictToRoot` off inside a sandbox such as a container or VM.
+- **Secrets are blocked.** `.env`, `.env.local` and similar files, and the `.git` folder, cannot be read, edited, created, deleted or searched, so your keys are never sent to the model provider. Files such as `.env.example` are allowed.
+- **Safe creates.** `createFile` never overwrites an existing file. Use `editFile` for changes.
+- **Precise edits.** `editFile` only applies when the text to replace appears exactly once, and it keeps the file's line endings (Windows or Linux).
+- **Limits.** Files over 5 MB are not read, long output is truncated, and searches skip `node_modules`, `dist`, binary files and files over 1 MB.
+
+### Custom delete approval
+
+By default, deleting a file prompts in the terminal (`Allow? [y/N]`). In servers or UIs, pass your own function. If it returns `false`, nothing is deleted.
+
+```ts
+const tools = createFileTools({
+    rootDir: '/path/to/project',
+    approve: async (message) => {
+        // message looks like: "delete file /path/to/project/old.txt"
+        return await askUserInYourUi(message);
+    },
+});
+```
+
+The terminal prompt reads from standard input. If your program also reads from the terminal, for example with `orchestrator.chat()`, use `approve` so the two do not compete for input.
 
 ## Writing your own tool
 
@@ -203,8 +276,8 @@ await orchestrator.chat();
 ## Exports
 
 - Classes: `ActBuilder`, `ActAgent`, `OrchBuilder`, `Orchestrator`, `PostgresStore`, `MongoStore`
-- Tools: `weatherTool`, `webSearchTool`, `createWebSearchTool`
-- Types: `ActTool`, `ActMessage`, `Interceptor`, `ActAgentOptions`, `SessionStore`, `WebSearchToolOptions`
+- Tools: `weatherTool`, `webSearchTool`, `createWebSearchTool`, `fileTools`, `createFileTools`
+- Types: `ActTool`, `ActMessage`, `Interceptor`, `ActAgentOptions`, `SessionStore`, `WebSearchToolOptions`, `FileToolsOptions`
 
 ## Notes
 

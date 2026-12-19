@@ -2,51 +2,42 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import readline from 'node:readline/promises';
 // ---------------------------------------------------------------------------
-// Config
+// Limits
 // ---------------------------------------------------------------------------
-const WORKSPACE_ROOT = process.cwd();
-const RESTRICT_TO_WORKSPACE = true; // set to false ONLY inside a sandbox (Docker/VM)
-const REQUIRE_DELETE_APPROVAL = true; // ask the user before deleting anything
 const MAX_OUTPUT_CHARS = 10_000;
+const MAX_READ_BYTES = 5 * 1024 * 1024; // refuse to load files bigger than 5 MB
 const MAX_LIST_ENTRIES = 500;
 const MAX_SEARCH_RESULTS = 100;
 const MAX_SEARCH_FILE_BYTES = 1024 * 1024; // skip files bigger than 1 MB when searching content
 const MAX_LINE_PREVIEW = 200;
 const IGNORED_DIRS = new Set(['node_modules', '.git', 'dist', 'build', '.next', '__pycache__', '.venv']);
 // ---------------------------------------------------------------------------
-// Helpers (all cross-platform: only node:fs / node:path, no shell commands)
+// Helpers that do not depend on the root folder (all cross-platform: only node:fs / node:path)
 // ---------------------------------------------------------------------------
-/** Resolves a path against the workspace root and blocks escapes like "../../etc". */
-function resolvePath(p) {
-    const raw = typeof p === 'string' ? p.trim() : '';
-    if (!raw)
-        throw new Error('no path provided');
-    const abs = path.resolve(WORKSPACE_ROOT, raw);
-    if (RESTRICT_TO_WORKSPACE) {
-        const rel = path.relative(WORKSPACE_ROOT, abs);
-        if (rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel)) {
-            throw new Error(`path "${raw}" is outside the workspace (${WORKSPACE_ROOT})`);
-        }
+function isSensitiveName(name) {
+    if (name === '.git' || name === '.env')
+        return true;
+    if (name.startsWith('.env.')) {
+        return !/\.(example|sample|template)$/i.test(name);
     }
-    return abs;
+    return false;
 }
-/** Path shown to the agent: relative to the workspace, always with forward slashes. */
-function display(abs) {
-    return path.relative(WORKSPACE_ROOT, abs).split(path.sep).join('/') || '.';
-}
-function fail(e) {
-    const err = e;
-    const where = err.path ? ` (${display(err.path)})` : '';
-    switch (err.code) {
-        case 'ENOENT': return `There was an Error: no such file or directory${where}.`;
-        case 'EEXIST': return `There was an Error: already exists${where}.`;
-        case 'EACCES':
-        case 'EPERM': return `There was an Error: permission denied${where}.`;
-        case 'EISDIR': return `There was an Error: path is a directory, not a file${where}.`;
-        case 'ENOTDIR': return `There was an Error: path is not a directory${where}.`;
-        case 'ENOTEMPTY': return `There was an Error: directory is not empty${where}.`;
-        default: return `There was an Error: ${err.message ?? String(e)}`;
+/** Real path of a path, or of its nearest existing parent when the path does not exist yet. */
+async function nearestRealPath(p) {
+    try {
+        return await fs.realpath(p);
     }
+    catch (e) {
+        const code = e.code;
+        const parent = path.dirname(p);
+        if ((code === 'ENOENT' || code === 'ENOTDIR') && parent !== p)
+            return nearestRealPath(parent);
+        throw e;
+    }
+}
+function isInside(base, target) {
+    const rel = path.relative(base, target);
+    return rel === '' || !(rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel));
 }
 // Keep the start and the end of long output
 function truncate(s) {
@@ -97,7 +88,7 @@ function detectEol(s) {
 function withEol(s, eol) {
     return s.replace(/\r\n/g, '\n').replace(/\n/g, eol);
 }
-async function askApproval(message) {
+async function askApprovalInTerminal(message) {
     const rl = readline.createInterface({ input: process.stdin, output: process.stderr });
     try {
         const ans = await rl.question(`\nAgent wants to:\n  ${message}\nAllow? [y/N] `);
@@ -144,239 +135,305 @@ async function* iterate(target, includeDirs) {
 // ---------------------------------------------------------------------------
 // Tools
 // ---------------------------------------------------------------------------
-const PATH_NOTE = `Input is a JSON object string with the fields shown in the signature (tools with a single main parameter also accept a plain string). ` +
-    `Paths are relative to the workspace (${WORKSPACE_ROOT}); use forward slashes on every OS (backslashes must be escaped in JSON).`;
-export const createFileTool = {
-    name: 'createFile',
-    description: `Creates a new file with the given content. Parent folders are created automatically. ` +
-        `Fails if the file already exists (use editFile to change existing files). ${PATH_NOTE}`,
-    doc: 'createFile({ filePath: string, content: string }): string',
-    async executor(input) {
-        try {
-            const { filePath, content } = parseArgs(input);
-            const abs = resolvePath(filePath);
-            await fs.mkdir(path.dirname(abs), { recursive: true });
-            const data = String(content ?? '');
-            await fs.writeFile(abs, data, { encoding: 'utf8', flag: 'wx' }); // 'wx' = fail if exists
-            return `Created ${display(abs)} (${Buffer.byteLength(data)} bytes).`;
+export function createFileTools(options = {}) {
+    const ROOT = path.resolve(options.rootDir ?? process.cwd());
+    const restrict = options.restrictToRoot ?? true;
+    const requireDeleteApproval = options.requireDeleteApproval ?? true;
+    const approve = options.approve ?? askApprovalInTerminal;
+    const allowSensitive = options.allowSensitiveFiles ?? false;
+    /** Path shown to the agent: relative to the workspace, always with forward slashes. */
+    const display = (abs) => path.relative(ROOT, abs).split(path.sep).join('/') || '.';
+    const hasSensitiveSegment = (base, target) => path.relative(base, target).split(path.sep).some(isSensitiveName);
+    /**
+     * Resolves a path against the root and enforces the safety rules:
+     * 1. no escaping the root with "../" (restrictToRoot)
+     * 2. no escaping through symlinks (checked with realpath)
+     * 3. no access to .env* files or .git unless allowSensitiveFiles is set
+     * followFinal=false is used for deletes, so a symlink itself can be removed without touching its target.
+     */
+    async function resolvePath(p, followFinal = true) {
+        const raw = typeof p === 'string' ? p.trim() : '';
+        if (!raw)
+            throw new Error('no path provided');
+        const abs = path.resolve(ROOT, raw);
+        if (restrict && !isInside(ROOT, abs)) {
+            throw new Error(`path "${raw}" is outside the workspace (${ROOT})`);
         }
-        catch (e) {
-            return fail(e);
+        if (!allowSensitive && hasSensitiveSegment(ROOT, abs)) {
+            throw new Error(`access to "${raw}" is blocked because it is a sensitive file`);
         }
-    },
-};
-export const readFileTool = {
-    name: 'readFile',
-    description: `Reads a text file and returns its contents. Optionally pass 1-based startLine / endLine to read only part of it. ` +
-        `Long output is truncated. ${PATH_NOTE}`,
-    doc: 'readFile({ filePath: string, startLine?: number, endLine?: number }): string',
-    async executor(input) {
-        try {
-            const { filePath, startLine, endLine } = parseArgs(input, 'filePath');
-            const abs = resolvePath(filePath);
-            const buf = await fs.readFile(abs);
-            if (looksBinary(buf))
-                return `There was an Error: ${display(abs)} looks like a binary file.`;
-            const text = buf.toString('utf8');
-            const start = toInt(startLine);
-            const end = toInt(endLine);
-            if (start === undefined && end === undefined)
-                return truncate(text);
-            const lines = text.split(/\r?\n/);
-            const from = Math.max(1, start ?? 1);
-            const to = Math.min(lines.length, end ?? lines.length);
-            if (from > to)
-                return `There was an Error: invalid range, file has ${lines.length} lines.`;
-            return `[${display(abs)} lines ${from}-${to} of ${lines.length}]\n${truncate(lines.slice(from - 1, to).join('\n'))}`;
-        }
-        catch (e) {
-            return fail(e);
-        }
-    },
-};
-export const editFileTool = {
-    name: 'editFile',
-    description: `Replaces one exact piece of text in an existing file. oldText must match the file exactly (including indentation) ` +
-        `and must appear exactly once; include a few surrounding lines if needed to make it unique. ` +
-        `Line endings (Windows \\r\\n vs Linux \\n) are handled automatically. ${PATH_NOTE}`,
-    doc: 'editFile({ filePath: string, oldText: string, newText: string }): string',
-    async executor(input) {
-        try {
-            const { filePath, oldText, newText } = parseArgs(input);
-            const abs = resolvePath(filePath);
-            if (typeof oldText !== 'string' || oldText === '') {
-                return 'There was an Error: oldText must be a non-empty string.';
+        if (restrict) {
+            const realRoot = await fs.realpath(ROOT);
+            const real = await nearestRealPath(followFinal ? abs : path.dirname(abs));
+            if (!isInside(realRoot, real)) {
+                throw new Error(`path "${raw}" resolves outside the workspace through a symlink`);
             }
-            const content = await fs.readFile(abs, 'utf8');
-            const eol = detectEol(content);
-            const needle = withEol(oldText, eol);
-            const replacement = withEol(String(newText ?? ''), eol);
-            const first = content.indexOf(needle);
-            if (first === -1) {
-                return `There was an Error: oldText was not found in ${display(abs)}. Use readFile and copy the text exactly.`;
+            if (!allowSensitive && hasSensitiveSegment(realRoot, real)) {
+                throw new Error(`access to "${raw}" is blocked because it is a sensitive file`);
             }
-            if (content.indexOf(needle, first + needle.length) !== -1) {
-                return `There was an Error: oldText appears more than once in ${display(abs)}. Add more surrounding context so it is unique.`;
+        }
+        return abs;
+    }
+    function fail(e) {
+        const err = e;
+        const where = err.path ? ` (${display(err.path)})` : '';
+        switch (err.code) {
+            case 'ENOENT': return `There was an Error: no such file or directory${where}.`;
+            case 'EEXIST': return `There was an Error: already exists${where}.`;
+            case 'EACCES':
+            case 'EPERM': return `There was an Error: permission denied${where}.`;
+            case 'EISDIR': return `There was an Error: path is a directory, not a file${where}.`;
+            case 'ENOTDIR': return `There was an Error: path is not a directory${where}.`;
+            case 'ENOTEMPTY': return `There was an Error: directory is not empty${where}.`;
+            default: return `There was an Error: ${err.message ?? String(e)}`;
+        }
+    }
+    const PATH_NOTE = `Input is a JSON object string with the fields shown in the signature (tools with a single main parameter also accept a plain string). ` +
+        `Paths are relative to the workspace (${ROOT}); use forward slashes on every OS (backslashes must be escaped in JSON).`;
+    const createFileTool = {
+        name: 'createFile',
+        description: `Creates a new file with the given content. Parent folders are created automatically. ` +
+            `Fails if the file already exists (use editFile to change existing files). ${PATH_NOTE}`,
+        doc: 'createFile({ filePath: string, content: string }): string',
+        async executor(input) {
+            try {
+                const { filePath, content } = parseArgs(input);
+                const abs = await resolvePath(filePath);
+                await fs.mkdir(path.dirname(abs), { recursive: true });
+                const data = String(content ?? '');
+                await fs.writeFile(abs, data, { encoding: 'utf8', flag: 'wx' }); // 'wx' = fail if exists
+                return `Created ${display(abs)} (${Buffer.byteLength(data)} bytes).`;
             }
-            // Slice instead of String.replace so "$&" or "$1" in newText are never interpreted
-            const updated = content.slice(0, first) + replacement + content.slice(first + needle.length);
-            await fs.writeFile(abs, updated, 'utf8');
-            return `Edited ${display(abs)} (1 replacement).`;
-        }
-        catch (e) {
-            return fail(e);
-        }
-    },
-};
-export const deleteFileTool = {
-    name: 'deleteFile',
-    description: `Deletes a single file (not a folder). The user may be asked to approve. ${PATH_NOTE}`,
-    doc: 'deleteFile({ filePath: string }): string',
-    async executor(input) {
-        try {
-            const { filePath } = parseArgs(input, 'filePath');
-            const abs = resolvePath(filePath);
-            const st = await fs.lstat(abs);
-            if (st.isDirectory()) {
-                return `There was an Error: ${display(abs)} is a directory. deleteFile only deletes files.`;
+            catch (e) {
+                return fail(e);
             }
-            if (REQUIRE_DELETE_APPROVAL && !(await askApproval(`delete file ${abs}`))) {
-                return 'The user rejected this deletion, so nothing was deleted. Do not retry it; ask what they would like instead.';
-            }
-            await fs.unlink(abs);
-            return `Deleted ${display(abs)}.`;
-        }
-        catch (e) {
-            return fail(e);
-        }
-    },
-};
-export const listFilesTool = {
-    name: 'listFiles',
-    description: `Lists files and folders in a directory (folders end with "/"). Set recursive to true to include subfolders; ` +
-        `node_modules, .git, dist and similar folders are skipped. Defaults to the workspace root. ${PATH_NOTE}`,
-    doc: 'listFiles({ dirPath?: string, recursive?: boolean }): string',
-    async executor(input) {
-        try {
-            const { dirPath, recursive } = parseArgs(input, 'dirPath');
-            const abs = resolvePath(dirPath && String(dirPath).trim() ? dirPath : '.');
-            const lines = [];
-            let truncated = false;
-            if (toBool(recursive)) {
-                for await (const entry of walk(abs)) {
-                    if (lines.length >= MAX_LIST_ENTRIES) {
-                        truncated = true;
-                        break;
-                    }
-                    const rel = path.relative(abs, entry.abs).split(path.sep).join('/');
-                    lines.push(entry.isDir ? `${rel}/` : rel);
+        },
+    };
+    const readFileTool = {
+        name: 'readFile',
+        description: `Reads a text file and returns its contents. Optionally pass 1-based startLine / endLine to read only part of it. ` +
+            `Long output is truncated. ${PATH_NOTE}`,
+        doc: 'readFile({ filePath: string, startLine?: number, endLine?: number }): string',
+        async executor(input) {
+            try {
+                const { filePath, startLine, endLine } = parseArgs(input, 'filePath');
+                const abs = await resolvePath(filePath);
+                const st = await fs.stat(abs);
+                if (st.size > MAX_READ_BYTES) {
+                    return `There was an Error: ${display(abs)} is too large to read (${st.size} bytes). Use searchFiles to find the part you need.`;
                 }
+                const buf = await fs.readFile(abs);
+                if (looksBinary(buf))
+                    return `There was an Error: ${display(abs)} looks like a binary file.`;
+                const text = buf.toString('utf8');
+                const start = toInt(startLine);
+                const end = toInt(endLine);
+                if (start === undefined && end === undefined)
+                    return truncate(text);
+                const lines = text.split(/\r?\n/);
+                const from = Math.max(1, start ?? 1);
+                const to = Math.min(lines.length, end ?? lines.length);
+                if (from > to)
+                    return `There was an Error: invalid range, file has ${lines.length} lines.`;
+                return `[${display(abs)} lines ${from}-${to} of ${lines.length}]\n${truncate(lines.slice(from - 1, to).join('\n'))}`;
             }
-            else {
-                const entries = await fs.readdir(abs, { withFileTypes: true });
-                entries.sort((a, b) => a.name.localeCompare(b.name));
-                for (const e of entries) {
-                    if (lines.length >= MAX_LIST_ENTRIES) {
-                        truncated = true;
-                        break;
-                    }
-                    lines.push(e.isDirectory() ? `${e.name}/` : e.name);
-                }
+            catch (e) {
+                return fail(e);
             }
-            if (lines.length === 0)
-                return `${display(abs)} is empty.`;
-            return (`${display(abs)}:\n${lines.join('\n')}` +
-                (truncated ? `\n...[stopped after ${MAX_LIST_ENTRIES} entries]` : ''));
-        }
-        catch (e) {
-            return fail(e);
-        }
-    },
-};
-export const createDirectoryTool = {
-    name: 'createDirectory',
-    description: `Creates a directory, including any missing parent folders. Succeeds quietly if it already exists. ${PATH_NOTE}`,
-    doc: 'createDirectory({ dirPath: string }): string',
-    async executor(input) {
-        try {
-            const { dirPath } = parseArgs(input, 'dirPath');
-            const abs = resolvePath(dirPath);
-            await fs.mkdir(abs, { recursive: true });
-            return `Directory ready: ${display(abs)}`;
-        }
-        catch (e) {
-            return fail(e);
-        }
-    },
-};
-export const searchFilesTool = {
-    name: 'searchFiles',
-    description: `Searches a project. mode "content" (default) finds lines containing the query text (case-insensitive) and returns ` +
-        `path:line: text. mode "name" finds files and folders whose path contains the query. ` +
-        `Skips node_modules, .git, dist, binary files and files over 1 MB. Defaults to the workspace root. ${PATH_NOTE}`,
-    doc: 'searchFiles({ query: string, dirPath?: string, mode?: "content" | "name" }): string',
-    async executor(input) {
-        try {
-            const { query, dirPath, mode } = parseArgs(input, 'query');
-            const q = typeof query === 'string' ? query : '';
-            if (!q)
-                return 'There was an Error: no search query provided.';
-            const needle = q.toLowerCase();
-            const root = resolvePath(dirPath && String(dirPath).trim() ? dirPath : '.');
-            const byName = String(mode ?? 'content').toLowerCase() === 'name';
-            const results = [];
-            let hitLimit = false;
-            for await (const entry of iterate(root, byName)) {
-                if (results.length >= MAX_SEARCH_RESULTS) {
-                    hitLimit = true;
-                    break;
+        },
+    };
+    const editFileTool = {
+        name: 'editFile',
+        description: `Replaces one exact piece of text in an existing file. oldText must match the file exactly (including indentation) ` +
+            `and must appear exactly once; include a few surrounding lines if needed to make it unique. ` +
+            `Line endings (Windows \\r\\n vs Linux \\n) are handled automatically. ${PATH_NOTE}`,
+        doc: 'editFile({ filePath: string, oldText: string, newText: string }): string',
+        async executor(input) {
+            try {
+                const { filePath, oldText, newText } = parseArgs(input);
+                const abs = await resolvePath(filePath);
+                if (typeof oldText !== 'string' || oldText === '') {
+                    return 'There was an Error: oldText must be a non-empty string.';
                 }
-                const shown = display(entry.abs);
-                if (byName) {
-                    if (shown.toLowerCase().includes(needle))
-                        results.push(entry.isDir ? `${shown}/` : shown);
-                    continue;
+                const st = await fs.stat(abs);
+                if (st.size > MAX_READ_BYTES) {
+                    return `There was an Error: ${display(abs)} is too large to edit (${st.size} bytes).`;
                 }
-                try {
-                    const st = await fs.stat(entry.abs);
-                    if (st.size > MAX_SEARCH_FILE_BYTES)
-                        continue;
-                    const buf = await fs.readFile(entry.abs);
-                    if (looksBinary(buf))
-                        continue;
-                    const lines = buf.toString('utf8').split(/\r?\n/);
-                    for (let i = 0; i < lines.length; i++) {
-                        const line = lines[i] ?? '';
-                        if (!line.toLowerCase().includes(needle))
-                            continue;
-                        if (results.length >= MAX_SEARCH_RESULTS) {
-                            hitLimit = true;
+                const content = await fs.readFile(abs, 'utf8');
+                const eol = detectEol(content);
+                const needle = withEol(oldText, eol);
+                const replacement = withEol(String(newText ?? ''), eol);
+                const first = content.indexOf(needle);
+                if (first === -1) {
+                    return `There was an Error: oldText was not found in ${display(abs)}. Use readFile and copy the text exactly.`;
+                }
+                if (content.indexOf(needle, first + needle.length) !== -1) {
+                    return `There was an Error: oldText appears more than once in ${display(abs)}. Add more surrounding context so it is unique.`;
+                }
+                // Slice instead of String.replace so "$&" or "$1" in newText are never interpreted
+                const updated = content.slice(0, first) + replacement + content.slice(first + needle.length);
+                await fs.writeFile(abs, updated, 'utf8');
+                return `Edited ${display(abs)} (1 replacement).`;
+            }
+            catch (e) {
+                return fail(e);
+            }
+        },
+    };
+    const deleteFileTool = {
+        name: 'deleteFile',
+        description: `Deletes a single file (not a folder). The user may be asked to approve. ${PATH_NOTE}`,
+        doc: 'deleteFile({ filePath: string }): string',
+        async executor(input) {
+            try {
+                const { filePath } = parseArgs(input, 'filePath');
+                const abs = await resolvePath(filePath, false);
+                const st = await fs.lstat(abs);
+                if (st.isDirectory()) {
+                    return `There was an Error: ${display(abs)} is a directory. deleteFile only deletes files.`;
+                }
+                if (requireDeleteApproval && !(await approve(`delete file ${abs}`))) {
+                    return 'The user rejected this deletion, so nothing was deleted. Do not retry it; ask what they would like instead.';
+                }
+                await fs.unlink(abs);
+                return `Deleted ${display(abs)}.`;
+            }
+            catch (e) {
+                return fail(e);
+            }
+        },
+    };
+    const listFilesTool = {
+        name: 'listFiles',
+        description: `Lists files and folders in a directory (folders end with "/"). Set recursive to true to include subfolders; ` +
+            `node_modules, .git, dist and similar folders are skipped. Defaults to the workspace root. ${PATH_NOTE}`,
+        doc: 'listFiles({ dirPath?: string, recursive?: boolean }): string',
+        async executor(input) {
+            try {
+                const { dirPath, recursive } = parseArgs(input, 'dirPath');
+                const abs = await resolvePath(dirPath && String(dirPath).trim() ? dirPath : '.');
+                const lines = [];
+                let truncated = false;
+                if (toBool(recursive)) {
+                    for await (const entry of walk(abs)) {
+                        if (lines.length >= MAX_LIST_ENTRIES) {
+                            truncated = true;
                             break;
                         }
-                        const preview = line.trim();
-                        results.push(`${shown}:${i + 1}: ${preview.length > MAX_LINE_PREVIEW ? preview.slice(0, MAX_LINE_PREVIEW) + '...' : preview}`);
+                        const rel = path.relative(abs, entry.abs).split(path.sep).join('/');
+                        lines.push(entry.isDir ? `${rel}/` : rel);
                     }
                 }
-                catch {
-                    // unreadable file: skip it
+                else {
+                    const entries = await fs.readdir(abs, { withFileTypes: true });
+                    entries.sort((a, b) => a.name.localeCompare(b.name));
+                    for (const e of entries) {
+                        if (lines.length >= MAX_LIST_ENTRIES) {
+                            truncated = true;
+                            break;
+                        }
+                        lines.push(e.isDirectory() ? `${e.name}/` : e.name);
+                    }
                 }
+                if (lines.length === 0)
+                    return `${display(abs)} is empty.`;
+                return (`${display(abs)}:\n${lines.join('\n')}` +
+                    (truncated ? `\n...[stopped after ${MAX_LIST_ENTRIES} entries]` : ''));
             }
-            if (results.length === 0)
-                return `No ${byName ? 'file names' : 'matches'} found for "${q}" in ${display(root)}.`;
-            return (truncate(results.join('\n')) +
-                (hitLimit ? `\n...[stopped after ${MAX_SEARCH_RESULTS} results, narrow your query or dirPath]` : ''));
-        }
-        catch (e) {
-            return fail(e);
-        }
-    },
-};
-export const fileTools = [
-    createFileTool,
-    readFileTool,
-    editFileTool,
-    deleteFileTool,
-    listFilesTool,
-    createDirectoryTool,
-    searchFilesTool,
-];
+            catch (e) {
+                return fail(e);
+            }
+        },
+    };
+    const createDirectoryTool = {
+        name: 'createDirectory',
+        description: `Creates a directory, including any missing parent folders. Succeeds quietly if it already exists. ${PATH_NOTE}`,
+        doc: 'createDirectory({ dirPath: string }): string',
+        async executor(input) {
+            try {
+                const { dirPath } = parseArgs(input, 'dirPath');
+                const abs = await resolvePath(dirPath);
+                await fs.mkdir(abs, { recursive: true });
+                return `Directory ready: ${display(abs)}`;
+            }
+            catch (e) {
+                return fail(e);
+            }
+        },
+    };
+    const searchFilesTool = {
+        name: 'searchFiles',
+        description: `Searches a project. mode "content" (default) finds lines containing the query text (case-insensitive) and returns ` +
+            `path:line: text. mode "name" finds files and folders whose path contains the query. ` +
+            `Skips node_modules, .git, dist, binary files, sensitive files and files over 1 MB. Defaults to the workspace root. ${PATH_NOTE}`,
+        doc: 'searchFiles({ query: string, dirPath?: string, mode?: "content" | "name" }): string',
+        async executor(input) {
+            try {
+                const { query, dirPath, mode } = parseArgs(input, 'query');
+                const q = typeof query === 'string' ? query : '';
+                if (!q)
+                    return 'There was an Error: no search query provided.';
+                const needle = q.toLowerCase();
+                const root = await resolvePath(dirPath && String(dirPath).trim() ? dirPath : '.');
+                const byName = String(mode ?? 'content').toLowerCase() === 'name';
+                const results = [];
+                let hitLimit = false;
+                for await (const entry of iterate(root, byName)) {
+                    if (results.length >= MAX_SEARCH_RESULTS) {
+                        hitLimit = true;
+                        break;
+                    }
+                    const shown = display(entry.abs);
+                    if (byName) {
+                        if (shown.toLowerCase().includes(needle))
+                            results.push(entry.isDir ? `${shown}/` : shown);
+                        continue;
+                    }
+                    try {
+                        // Re-runs the safety checks, so symlinks and sensitive files are skipped
+                        await resolvePath(entry.abs);
+                        const st = await fs.stat(entry.abs);
+                        if (st.size > MAX_SEARCH_FILE_BYTES)
+                            continue;
+                        const buf = await fs.readFile(entry.abs);
+                        if (looksBinary(buf))
+                            continue;
+                        const lines = buf.toString('utf8').split(/\r?\n/);
+                        for (let i = 0; i < lines.length; i++) {
+                            const line = lines[i] ?? '';
+                            if (!line.toLowerCase().includes(needle))
+                                continue;
+                            if (results.length >= MAX_SEARCH_RESULTS) {
+                                hitLimit = true;
+                                break;
+                            }
+                            const preview = line.trim();
+                            results.push(`${shown}:${i + 1}: ${preview.length > MAX_LINE_PREVIEW ? preview.slice(0, MAX_LINE_PREVIEW) + '...' : preview}`);
+                        }
+                    }
+                    catch {
+                        // unreadable, blocked or escaping file: skip it
+                    }
+                }
+                if (results.length === 0)
+                    return `No ${byName ? 'file names' : 'matches'} found for "${q}" in ${display(root)}.`;
+                return (truncate(results.join('\n')) +
+                    (hitLimit ? `\n...[stopped after ${MAX_SEARCH_RESULTS} results, narrow your query or dirPath]` : ''));
+            }
+            catch (e) {
+                return fail(e);
+            }
+        },
+    };
+    return [
+        createFileTool,
+        readFileTool,
+        editFileTool,
+        deleteFileTool,
+        listFilesTool,
+        createDirectoryTool,
+        searchFilesTool,
+    ];
+}
+/** Ready-made set rooted at process.cwd() with safe defaults. Use createFileTools({ rootDir }) to customise. */
+export const fileTools = createFileTools();
