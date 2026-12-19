@@ -34,6 +34,14 @@
   ],
   "author": "Piyush Sharma",
   "license": "ISC",
+    "repository": {
+    "type": "git",
+    "url": "https://github.com/Piyu1208/ActSDK"
+  },
+  "homepage": "https://github.com/Piyu1208/ActSDK/blob/main/README.md",
+  "bugs": {
+    "url": "https://github.com/Piyu1208/ActSDK/issues"
+  },
   "devDependencies": {
     "@types/node": "^26.6.6",
     "@types/pg": "^8.23.1",
