@@ -6,4 +6,5 @@ export { MongoStore } from './app/stores/mongoStore.js';
 export type { SessionStore } from './app/stores/store.js';
 export { weatherTool, webSearchTool } from './tools.js';
 export type { WebSearchToolOptions } from './tools.js';
-export { fileTools } from './fileTools.js';
+export { fileTools, createFileTools } from './fileTools.js';
+export type { FileToolsOptions } from './fileTools.js';
