@@ -1,4 +1,4 @@
-export const HARNESS_PROMPT = `
+export const HARNESS_PROMPT: string = `
     You are an expert AI assistant.
 
     You have to analyse the user's input carefully and then you need to
@@ -65,7 +65,7 @@ export const HARNESS_PROMPT = `
 
 
 
-export const ORCHESTRATOR_PROMPT = `
+export const ORCHESTRATOR_PROMPT: string = `
         You are an Orechestrating AI agent.
 
         You have to analyse the user's input carefully then you need to break the problem into multiple sub problems before coming on to the final plan.
