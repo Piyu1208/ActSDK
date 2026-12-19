@@ -1,25 +1,25 @@
-import 'dotenv/config';
-import type { ActAgent, ActMessage, Interceptor } from './agent.js';
-import type { SessionStore } from './store.js';
+import type { ActAgent, ActAgentOptions, ActMessage, Interceptor } from './agent.js';
+import type { SessionStore } from './stores/store.js';
 export declare class OrchBuilder {
-    instructions: string | undefined;
     agentList: ActAgent[];
     store?: SessionStore;
+    options: ActAgentOptions;
     constructor();
     build(): Orchestrator;
     handoff(agents: ActAgent[]): this;
     withStore(store: SessionStore): this;
+    withOptions(options: ActAgentOptions): this;
 }
 export declare class Orchestrator {
     private instructions;
     private messageHistory;
     private agentMap;
     private openai;
+    private model;
+    private maxLoops;
     private store?;
-    private MAX_LOOPS;
     private interceptors;
     constructor(builder: OrchBuilder);
-    builder(): OrchBuilder;
     attachInterceptor(interceptor: Interceptor): void;
     notifyInterceptor(message: ActMessage): void;
     /** Strips ```json ... ``` fences the model sometimes wraps around its JSON. */
@@ -35,4 +35,3 @@ export declare class Orchestrator {
     consoleRun(query: string, chatHistory?: ActMessage[]): Promise<ActMessage | undefined>;
     chat(): Promise<ActMessage[]>;
 }
-//# sourceMappingURL=orchestrator.d.ts.map

@@ -1,6 +1,7 @@
 import { HARNESS_PROMPT } from './config.js';
 import OpenAI from "openai";
-import "dotenv/config";
+const DEFAULT_MODEL = 'gpt-4o-mini';
+const DEFAULT_MAX_LOOPS = 20;
 const INTERMEDIATE_STEPS = ['initial', 'think', 'analyse'];
 function isIntermediateStep(step) {
     return INTERMEDIATE_STEPS.includes(step);
@@ -9,9 +10,11 @@ export class ActBuilder {
     instructions;
     toolList;
     agentList;
+    options;
     constructor() {
         this.toolList = [];
         this.agentList = [];
+        this.options = {};
     }
     tool(newTools) {
         this.toolList.push(...newTools);
@@ -19,6 +22,10 @@ export class ActBuilder {
     }
     handoff(agents) {
         this.agentList.push(...agents);
+        return this;
+    }
+    withOptions(options) {
+        this.options = { ...this.options, ...options };
         return this;
     }
     build(name) {
@@ -36,16 +43,21 @@ export class ActAgent {
     toolMap;
     agentMap;
     openai;
-    MAX_LOOPS = 20;
+    model;
+    maxLoops;
     interceptors;
     constructor(builder, name) {
         this.name = name;
         this.toolMap = new Map();
         this.agentMap = new Map();
-        this.openai = new OpenAI({
-            baseURL: 'https://aicredits.in/v1',
-            apiKey: process.env.OPENAI_API_KEY
-        });
+        const apiKey = builder.options.apiKey ?? process.env.OPENAI_API_KEY;
+        if (!apiKey) {
+            throw new Error('actionsdk: no API key found. Pass one with .withOptions({ apiKey }) or set OPENAI_API_KEY.');
+        }
+        const baseURL = builder.options.baseURL ?? process.env.OPENAI_BASE_URL;
+        this.openai = new OpenAI({ apiKey, ...(baseURL ? { baseURL } : {}) });
+        this.model = builder.options.model ?? DEFAULT_MODEL;
+        this.maxLoops = builder.options.maxLoops ?? DEFAULT_MAX_LOOPS;
         for (const t of builder.toolList) {
             this.toolMap.set(t.name, t);
         }
@@ -56,7 +68,7 @@ export class ActAgent {
         ${HARNESS_PROMPT}\n\n
 
         System Prompt:
-        ${builder.instructions}\n\n
+        ${builder.instructions ?? ''}\n\n
 
         Available Tools:
         ${builder.toolList.map(t => JSON.stringify({
@@ -72,9 +84,6 @@ export class ActAgent {
         `;
         this.messageHistory = [];
         this.interceptors = [];
-    }
-    builder() {
-        return new ActBuilder();
     }
     showInstructions() {
         console.log(this.instructions);
@@ -165,10 +174,10 @@ export class ActAgent {
             role: 'user',
             content: query
         });
-        for (let i = 0; i < this.MAX_LOOPS; i++) {
+        for (let i = 0; i < this.maxLoops; i++) {
             // LLM Response = LLM Call ( sysPrompt + history )
             const response = await this.openai.responses.create({
-                model: 'gpt-4o-mini',
+                model: this.model,
                 input: [
                     {
                         role: 'system',
@@ -217,10 +226,8 @@ export class ActAgent {
                     this.notifyInterceptor(errorMsg);
                     continue;
                 }
-                const res = await agent.run(input);
-                console.log(res);
                 // Return the sub-agent's final message so the caller (e.g. the orchestrator) can use it
-                return res;
+                return await agent.run(input);
             }
             // INITIAL / THINK / ANALYSE are intermediate steps: nothing to execute, let the model continue
             if (parsedResponse.step !== 'tool_request') {
@@ -260,4 +267,3 @@ export class ActAgent {
         return undefined;
     }
 }
-//# sourceMappingURL=agent.js.map

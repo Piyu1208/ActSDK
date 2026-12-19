@@ -109,4 +109,3 @@ export const ORCHESTRATOR_PROMPT = `
         Output Format:
         { "step": "THINK" | "PLAN" | "ANALYSE" | "HANDOFF" | "OUTPUT", "text": "<The Actual Text>", "agentName": "<NAME OF AGENT>", "input": "INPUT FOR AGENT" }
 `;
-//# sourceMappingURL=config.js.map

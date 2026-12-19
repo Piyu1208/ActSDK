@@ -1,4 +1,3 @@
-import "dotenv/config";
 export interface ActTool {
     name: string;
     description: string;
@@ -10,13 +9,25 @@ export interface ActMessage {
     content: string;
 }
 export type Interceptor = (message: ActMessage) => void;
+export interface ActAgentOptions {
+    /** Falls back to the OPENAI_API_KEY environment variable. */
+    apiKey?: string | undefined;
+    /** Falls back to OPENAI_BASE_URL, then the OpenAI default endpoint. */
+    baseURL?: string | undefined;
+    /** Defaults to 'gpt-4o-mini'. */
+    model?: string | undefined;
+    /** Maximum LLM calls per run(). Defaults to 20. */
+    maxLoops?: number | undefined;
+}
 export declare class ActBuilder {
     instructions: string | undefined;
     toolList: ActTool[];
     agentList: ActAgent[];
+    options: ActAgentOptions;
     constructor();
     tool(newTools: ActTool[]): this;
     handoff(agents: ActAgent[]): this;
+    withOptions(options: ActAgentOptions): this;
     build(name: string): ActAgent;
     setInstructions(instructions: string): this;
 }
@@ -27,10 +38,10 @@ export declare class ActAgent {
     private toolMap;
     private agentMap;
     private openai;
-    private MAX_LOOPS;
+    private model;
+    private maxLoops;
     private interceptors;
     constructor(builder: ActBuilder, name: string);
-    builder(): ActBuilder;
     showInstructions(): void;
     attachInterceptor(interceptor: Interceptor): void;
     notifyInterceptor(message: ActMessage): void;
@@ -43,4 +54,3 @@ export declare class ActAgent {
     private parseStep;
     run(query: string): Promise<ActMessage | undefined>;
 }
-//# sourceMappingURL=agent.d.ts.map

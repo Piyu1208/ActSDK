@@ -1,6 +1,5 @@
 import { HARNESS_PROMPT } from './config.js';
 import OpenAI from "openai";
-import "dotenv/config";
 
 export interface ActTool {
     name: string,
@@ -15,6 +14,20 @@ export interface ActMessage {
 }
 
 export type Interceptor = (message: ActMessage) => void
+
+export interface ActAgentOptions {
+    /** Falls back to the OPENAI_API_KEY environment variable. */
+    apiKey?: string | undefined;
+    /** Falls back to OPENAI_BASE_URL, then the OpenAI default endpoint. */
+    baseURL?: string | undefined;
+    /** Defaults to 'gpt-4o-mini'. */
+    model?: string | undefined;
+    /** Maximum LLM calls per run(). Defaults to 20. */
+    maxLoops?: number | undefined;
+}
+
+const DEFAULT_MODEL = 'gpt-4o-mini';
+const DEFAULT_MAX_LOOPS = 20;
 
 const INTERMEDIATE_STEPS = ['initial', 'think', 'analyse'] as const;
 type IntermediateStep = typeof INTERMEDIATE_STEPS[number];
@@ -33,10 +46,12 @@ export class ActBuilder {
     public instructions: string | undefined;
     public toolList: ActTool[];
     public agentList: ActAgent[];
+    public options: ActAgentOptions;
 
     constructor() {
         this.toolList = [];
         this.agentList = [];
+        this.options = {};
     }
 
     public tool(newTools: ActTool[]) {
@@ -46,6 +61,11 @@ export class ActBuilder {
 
     public handoff(agents: ActAgent[]) {
         this.agentList.push(...agents);
+        return this;
+    }
+
+    public withOptions(options: ActAgentOptions) {
+        this.options = { ...this.options, ...options };
         return this;
     }
 
@@ -67,18 +87,26 @@ export class ActAgent {
     private toolMap: Map<string, ActTool>;
     private agentMap: Map<string, ActAgent>;
     private openai: OpenAI;
-
-    private MAX_LOOPS = 20;
+    private model: string;
+    private maxLoops: number;
     private interceptors: Interceptor[];
 
     constructor(builder: ActBuilder, name: string) {
         this.name = name;
         this.toolMap = new Map();
         this.agentMap = new Map();
-        this.openai = new OpenAI({
-            baseURL: 'https://aicredits.in/v1',
-            apiKey: process.env.OPENAI_API_KEY
-        })
+
+        const apiKey = builder.options.apiKey ?? process.env.OPENAI_API_KEY;
+        if (!apiKey) {
+            throw new Error(
+                'actionsdk: no API key found. Pass one with .withOptions({ apiKey }) or set OPENAI_API_KEY.'
+            );
+        }
+        const baseURL = builder.options.baseURL ?? process.env.OPENAI_BASE_URL;
+
+        this.openai = new OpenAI({ apiKey, ...(baseURL ? { baseURL } : {}) });
+        this.model = builder.options.model ?? DEFAULT_MODEL;
+        this.maxLoops = builder.options.maxLoops ?? DEFAULT_MAX_LOOPS;
 
         for (const t of builder.toolList) {
             this.toolMap.set(t.name, t)
@@ -88,12 +116,11 @@ export class ActAgent {
             this.agentMap.set(a.name, a);
         }
 
-
         this.instructions = `
         ${HARNESS_PROMPT}\n\n
 
         System Prompt:
-        ${builder.instructions}\n\n
+        ${builder.instructions ?? ''}\n\n
 
         Available Tools:
         ${builder.toolList.map(t => JSON.stringify({
@@ -110,10 +137,6 @@ export class ActAgent {
 
         this.messageHistory = [];
         this.interceptors = [];
-    }
-
-    builder() {
-        return new ActBuilder();
     }
 
     public showInstructions() {
@@ -219,11 +242,11 @@ export class ActAgent {
             content: query
         });
 
-        for (let i = 0; i < this.MAX_LOOPS; i++) {
+        for (let i = 0; i < this.maxLoops; i++) {
 
             // LLM Response = LLM Call ( sysPrompt + history )
             const response = await this.openai.responses.create({
-                model: 'gpt-4o-mini',
+                model: this.model,
                 input: [
                     {
                         role: 'system',
@@ -278,11 +301,8 @@ export class ActAgent {
                     continue;
                 }
 
-                const res = await agent.run(input);
-                console.log(res);
-
                 // Return the sub-agent's final message so the caller (e.g. the orchestrator) can use it
-                return res;
+                return await agent.run(input);
             }
 
             // INITIAL / THINK / ANALYSE are intermediate steps: nothing to execute, let the model continue
