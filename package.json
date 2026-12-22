@@ -20,6 +20,8 @@
     "clean": "node -e \"fs.rmSync('dist',{recursive:true,force:true})\"",
     "build": "npm run clean && tsc",
     "dev": "tsx examples/demo.ts",
+    "test": "vitest run",
+    "test:watch": "vitest",
     "prepublishOnly": "npm run build"
   },
   "engines": {
@@ -34,7 +36,7 @@
   ],
   "author": "Piyush Sharma",
   "license": "ISC",
-    "repository": {
+  "repository": {
     "type": "git",
     "url": "https://github.com/Piyu1208/ActSDK"
   },
@@ -45,9 +47,10 @@
   "devDependencies": {
     "@types/node": "^26.6.6",
     "@types/pg": "^8.23.1",
+    "dotenv": "^18.0.10",
     "tsx": "^4.23.15",
     "typescript": "^7.0.2",
-    "dotenv": "^18.0.10"
+    "vitest": "^5.1.2"
   },
   "dependencies": {
     "@tavily/core": "^1.1.0",
