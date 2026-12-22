@@ -26,6 +26,34 @@ describe("ActAgent", () => {
             .withOptions({ apiKey: "" })
             .build("TestAgent");
     }).toThrow();
+  });
+
+
+
+
+  it("should execute a registered tool", async () => {
+    let executed = false;
+
+    const agent = new ActBuilder()
+        .tool([
+            {
+                name: "getWeather",
+                description: "Gets weather information",
+                executor: async (input) => {
+                    executed = true;
+                    return `Weather in ${input} is sunny`;
+                },
+            },
+        ])
+        .withOptions({
+            baseURL: process.env.OPENAI_BASE_URL ?? 'https://aicredits.in/v1',
+            apiKey: process.env.OPENAI_API_KEY!,            
+        })
+        .build("TestAgent");
+
+    await agent.run("What is the weather in Jaipur?");
+
+    expect(executed).toBe(true);
   })
-}, 15000);
+}, 25000);
 
