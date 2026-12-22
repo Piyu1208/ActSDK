@@ -17,5 +17,15 @@ describe("ActAgent", () => {
     expect(result?.role).toBe("assistant");
     expect(result?.content).toBeTruthy();
   });
+
+
+
+  it("should throw an error when API key is missing", () => {
+    expect(() => {
+        new ActBuilder()
+            .withOptions({ apiKey: "" })
+            .build("TestAgent");
+    }).toThrow();
+  })
 }, 15000);
 
